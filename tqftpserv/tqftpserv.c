@@ -3,6 +3,7 @@
  * Copyright (c) 2018, Linaro Ltd.
  */
 #include <arpa/inet.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -18,6 +19,7 @@
 #include "translate.h"
 
 #define MAX(x, y) ((x) > (y) ? (x) : (y))
+#define MAX_INSTANCES 16
 
 /* RFC 2348: TFTP Blocksize Option - valid range 8 to 65464 bytes */
 #define MIN_BLKSIZE 8
@@ -179,6 +181,25 @@ static void tftp_send_error_to(struct sockaddr_qrtr *sq, enum tftp_error code, c
 	close(sock);
 }
 
+static ssize_t send_retry(int sock, const void *buf, size_t len)
+{
+	struct pollfd pfd = { .fd = sock, .events = POLLOUT };
+	int tries;
+	ssize_t n;
+
+	for (tries = 0; tries < 20; tries++) {
+		n = send(sock, buf, len, 0);
+		if (n >= 0)
+			return n;
+		if (errno != EAGAIN && errno != EWOULDBLOCK &&
+		    errno != ENOBUFS && errno != EINTR)
+			return n;
+		poll(&pfd, 1, 50);
+	}
+
+	return -1;
+}
+
 static ssize_t tftp_send_data(struct tftp_client *client,
 			      unsigned int block, size_t offset, size_t response_size)
 {
@@ -216,7 +237,7 @@ static ssize_t tftp_send_data(struct tftp_client *client,
 	}
 
 	log_debug("Sending %zd bytes of DATA to %d:%d\n", send_len, client->sq.sq_node, client->sq.sq_port);
-	return send(client->sock, buf, send_len, 0);
+	return send_retry(client->sock, buf, send_len);
 }
 
 
@@ -325,7 +346,7 @@ static int tftp_send_oack(int sock, size_t *blocksize, size_t *tsize,
 
 static int parse_options(const char *buf, size_t len, size_t *blksize,
 			 ssize_t *tsize, size_t *wsize, unsigned int *timeoutms,
-			 size_t *rsize, off_t *seek)
+			 size_t *rsize, off_t *seek, bool *do_unlink)
 {
 	const char *opt, *value;
 	long long parsed_val;
@@ -412,6 +433,9 @@ static int parse_options(const char *buf, size_t len, size_t *blksize,
 				return -1;
 			}
 			*wsize = (size_t)parsed_val;
+		} else if (!strcmp(opt, "unlink")) {
+			if (do_unlink)
+				*do_unlink = true;
 		} else if (!strcmp(opt, "seek")) {
 			errno = 0;
 			parsed_val = strtoll(value, &endptr, 10);
@@ -444,6 +468,7 @@ static void handle_rrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
 	size_t wsize = 1;
 	off_t seek = 0;
 	bool do_oack = false;
+	bool do_unlink = false;
 	int sock;
 	int ret;
 	int fd;
@@ -489,7 +514,7 @@ static void handle_rrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
 	if (p < buf + len) {
 		do_oack = true;
 		ret = parse_options(p, len - (p - buf), &blksize, &tsize, &wsize,
-				    &timeoutms, &rsize, &seek);
+				    &timeoutms, &rsize, &seek, NULL);
 		if (ret < 0) {
 			log_err("Invalid options in RRQ, rejecting\n");
 			tftp_send_error_to(sq, TFTP_ERROR_EOPTNEG, "Option negotiation failed");
@@ -602,6 +627,7 @@ static void handle_wrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
 	size_t wsize = 1;
 	off_t seek = 0;
 	bool do_oack = false;
+	bool do_unlink = false;
 	int sock;
 	int ret;
 	int fd;
@@ -649,12 +675,28 @@ static void handle_wrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
 	if (p < buf + len) {
 		do_oack = true;
 		ret = parse_options(p, len - (p - buf), &blksize, &tsize, &wsize,
-				    &timeoutms, &rsize, &seek);
+				    &timeoutms, &rsize, &seek, &do_unlink);
 		if (ret < 0) {
 			log_err("Invalid options in WRQ, rejecting\n");
 			tftp_send_error_to(sq, TFTP_ERROR_EOPTNEG, "Option negotiation failed");
 			return;
 		}
+	}
+
+	/* Qualcomm extension: a WRQ with the "unlink" option removes the file */
+	if (do_unlink) {
+		log_debug("unlink request for %s from %d:%d\n", filename, sq->sq_node, sq->sq_port);
+		if (translate_unlink(filename) < 0) {
+			tftp_send_error_to(sq, TFTP_ERROR_ENOENT, "File not found");
+			return;
+		}
+		sock = qrtr_open(0);
+		if (sock < 0)
+			return;
+		if (connect(sock, (struct sockaddr *)sq, sizeof(*sq)) == 0)
+			tftp_send_oack(sock, &blksize, (size_t *)&tsize, NULL, &timeoutms, NULL, NULL);
+		close(sock);
+		return;
 	}
 
 	fd = translate_open(filename, O_WRONLY | O_CREAT);
@@ -899,13 +941,19 @@ static void print_usage(void)
 {
 	extern const char *__progname;
 
-	fprintf(stderr, "Usage: %s [-d] [-h]\n", __progname);
+	fprintf(stderr, "Usage: %s [-i WORD] [-d] [-h]\n", __progname);
+	fprintf(stderr, " -i WORD\tAlso publish service 4096 with instance word WORD (repeatable)\n");
 	fprintf(stderr, " -d\tPrint detailed debug information\n");
 	fprintf(stderr, " -h\tPrint this usage info\n");
 }
 
 int main(int argc, char **argv)
 {
+	unsigned int instances[MAX_INSTANCES];
+	int extra_fds[MAX_INSTANCES];
+	int n_instances = 0;
+	int rx_fd;
+	int i;
 	struct tftp_client *client;
 	struct tftp_client *next;
 	struct sockaddr_qrtr sq;
@@ -920,8 +968,12 @@ int main(int argc, char **argv)
 	int ret;
 	int fd;
 
-	while ((opt = getopt(argc, argv, "dh")) != -1) {
+	while ((opt = getopt(argc, argv, "dhi:")) != -1) {
 		switch (opt) {
+		case 'i':
+			if (n_instances < MAX_INSTANCES)
+				instances[n_instances++] = strtoul(optarg, NULL, 0);
+			break;
 		case 'd':
 			tftp_debug = true;
 			break;
@@ -951,10 +1003,24 @@ int main(int argc, char **argv)
 		exit(1);
 	}
 
+	/* Extra instance words (-i): e.g. external SDX55M looks up 4096 instance 3 */
+	for (i = 0; i < n_instances; i++) {
+		extra_fds[i] = qrtr_open(0);
+		if (extra_fds[i] < 0 ||
+		    qrtr_publish(extra_fds[i], 4096, instances[i] & 0xff, instances[i] >> 8) < 0) {
+			fprintf(stderr, "failed to publish instance %u\n", instances[i]);
+			exit(1);
+		}
+	}
+
 	for (;;) {
 		FD_ZERO(&rfds);
 		FD_SET(fd, &rfds);
 		nfds = fd;
+		for (i = 0; i < n_instances; i++) {
+			FD_SET(extra_fds[i], &rfds);
+			nfds = MAX(nfds, extra_fds[i]);
+		}
 
 		list_for_each_entry(client, &writers, node) {
 			FD_SET(client->sock, &rfds);
@@ -992,9 +1058,16 @@ int main(int argc, char **argv)
 			}
 		}
 
-		if (FD_ISSET(fd, &rfds)) {
+		rx_fd = -1;
+		if (FD_ISSET(fd, &rfds))
+			rx_fd = fd;
+		for (i = 0; i < n_instances && rx_fd < 0; i++)
+			if (FD_ISSET(extra_fds[i], &rfds))
+				rx_fd = extra_fds[i];
+
+		if (rx_fd >= 0) {
 			sl = sizeof(sq);
-			len = recvfrom(fd, buf, sizeof(buf), 0, (void *)&sq, &sl);
+			len = recvfrom(rx_fd, buf, sizeof(buf) - 1, 0, (void *)&sq, &sl);
 			if (len < 0) {
 				ret = -errno;
 				if (ret != -ENETRESET)
