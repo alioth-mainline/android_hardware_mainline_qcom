@@ -159,6 +159,26 @@ static int translate_readonly(const char *file)
 	free(firmware_value_copy);
 	closedir(class_dir);
 
+	/*
+	 * No remoteproc owns the file (e.g. PCIe-attached SDX55M modem):
+	 * fall back to the firmware directories directly so
+	 * /readonly/firmware/image/X resolves to FIRMWARE_BASE/X.
+	 */
+	if (fd < 0) {
+		if (strlen(fw_sysfs_path) > 0 &&
+		    strlen(fw_sysfs_path) + 1 + strlen(file) + 1 < sizeof(path)) {
+			strcpy(path, fw_sysfs_path);
+			strcat(path, "/");
+			strcat(path, file);
+			fd = open_maybe_compressed(path);
+		}
+		if (fd < 0 && strlen(FIRMWARE_BASE) + strlen(file) + 1 < sizeof(path)) {
+			strcpy(path, FIRMWARE_BASE);
+			strcat(path, file);
+			fd = open_maybe_compressed(path);
+		}
+	}
+
 	return fd;
 }
 
@@ -213,6 +233,26 @@ int translate_open(const char *path, int flags)
 	fprintf(stderr, "invalid path %s, rejecting\n", path);
 	errno = ENOENT;
 	return -1;
+}
+
+int translate_unlink(const char *path)
+{
+	int base;
+	int ret;
+
+	if (strncmp(path, READWRITE_PATH, strlen(READWRITE_PATH))) {
+		errno = EACCES;
+		return -1;
+	}
+
+	base = open(TQFTPSERV_TMP, O_RDONLY | O_DIRECTORY);
+	if (base < 0)
+		return -1;
+
+	ret = unlinkat(base, path + strlen(READWRITE_PATH), 0);
+	close(base);
+
+	return ret;
 }
 
 /* linux-firmware uses .zst as file extension */
