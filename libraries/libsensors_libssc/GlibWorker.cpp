@@ -13,6 +13,7 @@
 #include <pthread.h>
 
 #include <cerrno>
+#include <chrono>
 #include <future>
 #include <memory>
 
@@ -90,7 +91,20 @@ void GlibWorker::Stop() {
     running_.store(false);
 }
 
+void GlibWorker::Abandon() {
+    stop_requested_.store(true);
+    running_.store(false);
+    g_main_context_wakeup(g_main_context_default());
+    if (thread_.joinable()) {
+        thread_.detach();
+    }
+}
+
 int32_t GlibWorker::Invoke(const Task& task) {
+    return InvokeWithTimeout(task, -1);
+}
+
+int32_t GlibWorker::InvokeWithTimeout(const Task& task, int64_t timeout_ms) {
     if (!running_.load()) {
         LOG(ERROR) << "GLib worker not running";
         return -EIO;
@@ -123,6 +137,11 @@ int32_t GlibWorker::Invoke(const Task& task) {
     g_source_attach(source, g_main_context_default());
     g_source_unref(source);
 
+    if (timeout_ms >= 0) {
+        if (future.wait_for(std::chrono::milliseconds(timeout_ms)) == std::future_status::timeout) {
+            return -ETIMEDOUT;
+        }
+    }
     return future.get();
 }
 

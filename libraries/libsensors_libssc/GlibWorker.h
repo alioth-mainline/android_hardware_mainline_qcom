@@ -38,12 +38,16 @@ class GlibWorker {
 
     void Start();
     void Stop();
+    // Detaches a wedged worker thread without joining, e.g. after InvokeWithTimeout()
+    // timed out inside a blocking libssc call.
+    void Abandon();
     bool IsRunning() const { return running_.load(); }
 
     // Runs `task` on the worker thread and waits for its result. When called
     // from a callback dispatched by the worker itself, the task runs inline.
     // Must not be called from the worker thread outside of a dispatch.
     int32_t Invoke(const Task& task);
+    int32_t InvokeWithTimeout(const Task& task, int64_t timeout_ms);
 
   private:
     void Run();
