@@ -82,16 +82,25 @@ void SscBackend::DiscoverSensors() {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
     std::vector<SscSensorKind> kinds = ConfiguredKinds();
 
-    while (true) {
+    while (worker_.IsRunning()) {
         for (SscSensorKind kind : kinds) {
+            if (!worker_.IsRunning()) {
+                return;
+            }
             bool already = false;
-            for (const auto& [handle, sensor] : sensors_) {
-                if (sensor->GetKind() == kind) already = true;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (const auto& [handle, sensor] : sensors_) {
+                    if (sensor->GetKind() == kind) already = true;
+                }
             }
             if (already) {
                 continue;
             }
             std::unique_ptr<SscSensor> sensor = SscSensor::Create(kind, next_handle_);
+            if (!worker_.IsRunning()) {
+                return;
+            }
             if (!sensor) {
                 continue;
             }
@@ -99,24 +108,49 @@ void SscBackend::DiscoverSensors() {
             sensor->SetCallback(
                     [this](const Event& event, bool wakeup) { OnEvent(event, wakeup); });
             LOG(INFO) << "SSC sensor discovered: " << sensor->Describe();
-            sensors_[sensor->GetHandle()] = std::move(sensor);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                sensors_[sensor->GetHandle()] = std::move(sensor);
+            }
         }
-        if (sensors_.size() == kinds.size() || std::chrono::steady_clock::now() >= deadline) {
+        size_t discovered = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            discovered = sensors_.size();
+        }
+        if (discovered == kinds.size() || std::chrono::steady_clock::now() >= deadline) {
             break;
         }
-        LOG(INFO) << "Waiting for the sensor DSP (" << sensors_.size() << "/" << kinds.size()
+        LOG(INFO) << "Waiting for the sensor DSP (" << discovered << "/" << kinds.size()
                   << " sensors found)";
         std::this_thread::sleep_for(std::chrono::milliseconds(kDiscoveryRetryMs));
     }
 }
 
 int32_t SscBackend::Initialize(const PostEventsCallback& callback) {
+    if (abandoned_.load()) {
+        return -ETIMEDOUT;
+    }
     post_events_ = callback;
     worker_.Start();
-    worker_.Invoke([this]() {
-        DiscoverSensors();
-        return 0;
-    });
+    // Cap discovery time so a stalled SLPI sns_registry (where libssc retries
+    // with g_usleep for up to 100s per sensor) cannot block HAL registration
+    // and trigger a system_server Watchdog bootloop.
+    const int64_t wait_ms = Settings::Get().GetInt("ssc.discovery_wait_ms", 0);
+    const int64_t timeout_ms = wait_ms + 12000;
+    const int32_t ret = worker_.InvokeWithTimeout(
+            [this]() {
+                DiscoverSensors();
+                return 0;
+            },
+            timeout_ms);
+    if (ret == -ETIMEDOUT) {
+        LOG(ERROR) << "SSC discovery timed out after " << timeout_ms
+                   << " ms (SLPI sns_registry unavailable); aborting SSC init";
+        abandoned_.store(true);
+        worker_.Abandon();
+        return -ETIMEDOUT;
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     LOG(INFO) << "SSC backend initialized with " << sensors_.size() << " sensor(s)";
     if (sensors_.empty()) {

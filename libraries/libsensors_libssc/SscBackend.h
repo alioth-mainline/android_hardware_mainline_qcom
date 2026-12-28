@@ -55,6 +55,7 @@ class SscBackend : public ISensorBackend {
     // Written only while the worker is stopped.
     PostEventsCallback post_events_;
     std::atomic<bool> paused_{false};
+    std::atomic<bool> abandoned_{false};
 };
 
 }  // namespace aidl::android::hardware::sensors::mainline
