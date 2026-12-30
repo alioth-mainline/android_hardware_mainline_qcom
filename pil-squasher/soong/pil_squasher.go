@@ -107,6 +107,10 @@ func (p *pilSquasher) RecoveryVariantNeeded(ctx android.ImageInterfaceContext) b
 	return false
 }
 
+func (p *pilSquasher) OtaRecoveryRamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
+	return false
+}
+
 func (p *pilSquasher) VendorRamdiskVariantNeeded(ctx android.ImageInterfaceContext) bool {
 	return true
 }
