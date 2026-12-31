@@ -64,6 +64,10 @@ enum qmi_elem_type {
 	QMI_SIGNED_4_BYTE_ENUM,
 	QMI_STRUCT,
 	QMI_STRING,
+	QMI_SIGNED_1_BYTE,
+	QMI_SIGNED_2_BYTE,
+	QMI_SIGNED_4_BYTE,
+	QMI_SIGNED_8_BYTE,
 };
 
 enum qmi_array_type {
@@ -140,6 +144,22 @@ int qrtr_poll(int sock, unsigned int ms);
 
 int qrtr_decode(struct qrtr_packet *dest, void *buf, size_t len,
 		const struct sockaddr_qrtr *sq);
+
+/**
+ * qmi_header - wire format header of QMI messages
+ * @type:       type of message
+ * @txn_id:     transaction id
+ * @msg_id:     message id
+ * @msg_len:    length of message payload following header
+ */
+struct qmi_header {
+	uint8_t type;
+	uint16_t txn_id;
+	uint16_t msg_id;
+	uint16_t msg_len;
+} __attribute__((packed));
+
+const struct qmi_header *qril_qmi_get_header(const struct qrtr_packet *pkt);
 
 int qmi_decode_header(const struct qrtr_packet *pkt, unsigned int *msg_id);
 int qmi_decode_message(void *c_struct, unsigned int *txn,

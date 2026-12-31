@@ -36,19 +36,6 @@
 
 #include "logging.h"
 
-/**
- * qmi_header - wireformat header of QMI messages
- * @type:       type of message
- * @txn_id:     transaction id
- * @msg_id:     message id
- * @msg_len:    length of message payload following header
- */
-struct qmi_header {
-	uint8_t type;
-	uint16_t txn_id;
-	uint16_t msg_id;
-	uint16_t msg_len;
-} __attribute__((packed));
 
 
 #define QMI_ENCDEC_ENCODE_TLV(type, length, p_dst) do { \
@@ -403,6 +390,10 @@ static int qmi_encode(struct qmi_elem_info *ei_array, void *out_buf,
 		case QMI_UNSIGNED_2_BYTE:
 		case QMI_UNSIGNED_4_BYTE:
 		case QMI_UNSIGNED_8_BYTE:
+		case QMI_SIGNED_1_BYTE:
+		case QMI_SIGNED_2_BYTE:
+		case QMI_SIGNED_4_BYTE:
+		case QMI_SIGNED_8_BYTE:
 		case QMI_SIGNED_1_BYTE_ENUM:
 		case QMI_SIGNED_2_BYTE_ENUM:
 		case QMI_SIGNED_4_BYTE_ENUM:
@@ -707,6 +698,10 @@ static int qmi_decode(struct qmi_elem_info *ei_array, void *out_c_struct,
 		case QMI_UNSIGNED_2_BYTE:
 		case QMI_UNSIGNED_4_BYTE:
 		case QMI_UNSIGNED_8_BYTE:
+		case QMI_SIGNED_1_BYTE:
+		case QMI_SIGNED_2_BYTE:
+		case QMI_SIGNED_4_BYTE:
+		case QMI_SIGNED_8_BYTE:
 		case QMI_SIGNED_1_BYTE_ENUM:
 		case QMI_SIGNED_2_BYTE_ENUM:
 		case QMI_SIGNED_4_BYTE_ENUM:
@@ -792,6 +787,22 @@ ssize_t qmi_encode_message(struct qrtr_packet *pkt, int type, int msg_id,
 	pkt->data_len = sizeof(*hdr) + msglen;
 
 	return pkt->data_len;
+}
+
+const struct qmi_header *qril_qmi_get_header(const struct qrtr_packet *pkt)
+{
+	const struct qmi_header *qmi;
+
+	if (!pkt || !pkt->data || pkt->data_len < sizeof(*qmi))
+		return NULL;
+
+	qmi = pkt->data;
+	if (qmi->msg_len != pkt->data_len - sizeof(*qmi)) {
+		LOGW("[QRTR] Invalid length of incoming qmi request\n");
+		return NULL;
+	}
+
+	return qmi;
 }
 
 int qmi_decode_header(const struct qrtr_packet *pkt, unsigned int *msg_id)
