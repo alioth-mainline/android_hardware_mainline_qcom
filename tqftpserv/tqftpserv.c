@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <libgen.h>
 #include <libqrtr.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -119,21 +120,6 @@ static void log_info(const char *fmt, ...)
 	fflush(stderr);
 }
 
-static int sanitize_path(const char *path)
-{
-	const char *p;
-
-	/* Check for "../" or "/../" */
-	for (p = path; *p; p++) {
-		if (p[0] == '.' && p[1] == '.' && p[2] == '/') {
-			if (p == path || p[-1] == '/')
-				return -1;
-		}
-	}
-
-	return 0;
-}
-
 static int tftp_send_error(int sock, enum tftp_error code, const char *msg)
 {
 	size_t len;
@@ -148,7 +134,7 @@ static int tftp_send_error(int sock, enum tftp_error code, const char *msg)
 
 	*(uint16_t *)buf = htons(OP_ERROR);
 	*(uint16_t *)(buf + 2) = htons(code);
-	strcpy(buf + 4, msg);
+	memcpy(buf + 4, msg, len - 4);
 
 	rc = send(sock, buf, len, 0);
 	free(buf);
@@ -334,7 +320,7 @@ static int tftp_send_oack(int sock, size_t *blocksize, size_t *tsize,
 		memcpy(p, "seek", 5);
 		p += 5;
 
-		n = snprintf(p, end - p, "%zd", *seek);
+		n = snprintf(p, end - p, "%zd", (size_t)*seek);
 		if (n < 0 || n >= end - p)
 			return -1;
 		p += n;
@@ -466,9 +452,10 @@ static void handle_rrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
 	unsigned int timeoutms = 1000;
 	size_t rsize = 0;
 	size_t wsize = 1;
-	off_t seek = 0;
+	off_t seek = -1;
 	bool do_oack = false;
 	bool do_unlink = false;
+	char clean_filename[PATH_MAX];
 	int sock;
 	int ret;
 	int fd;
@@ -503,13 +490,15 @@ static void handle_rrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
 		return;
 	}
 
-	/* Validate filename for path traversal attacks */
-	if (sanitize_path(filename) < 0) {
+	/* Normalize (collapse repeated slashes) and validate the filename */
+	if (normalize_and_sanitize_path(filename, clean_filename,
+					sizeof(clean_filename)) < 0) {
 		log_err("read with invalid filename requested from %d:%d: %s\n",
 			sq->sq_node, sq->sq_port, filename);
 		tftp_send_error_to(sq, TFTP_ERROR_EACCESS, "Access violation");
 		return;
 	}
+	filename = clean_filename;
 
 	if (p < buf + len) {
 		do_oack = true;
@@ -560,6 +549,12 @@ static void handle_rrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
 	}
 
 	client = calloc(1, sizeof(*client));
+	if (!client) {
+		log_err("Memory allocation failure\n");
+		tftp_send_error(sock, TFTP_ERROR_UNDEF, "Resources temporarily unavailable");
+		/* client is NULL; free(NULL) is a no-op, fd and sock get closed */
+		goto out_free_client;
+	}
 	client->sq = *sq;
 	client->sock = sock;
 	client->fd = fd;
@@ -567,13 +562,13 @@ static void handle_rrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
 	client->rsize = rsize;
 	client->wsize = wsize;
 	client->timeoutms = timeoutms;
-	client->seek = seek;
+	client->seek = seek < 0 ? 0 : seek;
 	client->rw_buf_size = blksize * wsize;
 
 	client->blk_buf = calloc(1, blksize + 4);
 	if (!client->blk_buf) {
 		log_err("Memory allocation failure\n");
-		tftp_send_error(sock, TFTP_ERROR_UNDEF, "Resources temporary unavailable");
+		tftp_send_error(sock, TFTP_ERROR_UNDEF, "Resources temporarily unavailable");
 		goto out_free_client;
 		return;
 	}
@@ -592,11 +587,11 @@ static void handle_rrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
 
 	if (do_oack) {
 		tftp_send_oack(client->sock, &blksize,
-			       tsize ? (size_t*)&tsize : NULL,
+			       (size_t *)&tsize,
 			       wsize ? &wsize : NULL,
 			       &client->timeoutms,
 			       rsize ? &rsize : NULL,
-			       seek ? &seek : NULL);
+			       seek >= 0 ? &seek : NULL);
 	} else {
 		tftp_send_data(client, 1, 0, 0);
 	}
@@ -625,9 +620,10 @@ static void handle_wrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
 	unsigned int timeoutms = 1000;
 	size_t rsize = 0;
 	size_t wsize = 1;
-	off_t seek = 0;
+	off_t seek = -1;
 	bool do_oack = false;
 	bool do_unlink = false;
+	char clean_filename[PATH_MAX];
 	int sock;
 	int ret;
 	int fd;
@@ -664,13 +660,15 @@ static void handle_wrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
 
 	log_debug("write request for %s (%s) from %d:%d\n", filename, mode, sq->sq_node, sq->sq_port);
 
-	/* Validate filename for path traversal attacks */
-	if (sanitize_path(filename) < 0) {
+	/* Normalize (collapse repeated slashes) and validate the filename */
+	if (normalize_and_sanitize_path(filename, clean_filename,
+					sizeof(clean_filename)) < 0) {
 		log_err("write with invalid filename requested from %d:%d: %s\n",
 			sq->sq_node, sq->sq_port, filename);
 		tftp_send_error_to(sq, TFTP_ERROR_EACCESS, "Access violation");
 		return;
 	}
+	filename = clean_filename;
 
 	if (p < buf + len) {
 		do_oack = true;
@@ -721,6 +719,12 @@ static void handle_wrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
 	}
 
 	client = calloc(1, sizeof(*client));
+	if (!client) {
+		log_err("Memory allocation failure\n");
+		tftp_send_error(sock, TFTP_ERROR_UNDEF, "Resources temporary unavailable");
+		/* client is NULL; free(NULL) is a no-op, fd and sock get closed */
+		goto out_free_client;
+	}
 	client->sq = *sq;
 	client->sock = sock;
 	client->fd = fd;
@@ -728,7 +732,7 @@ static void handle_wrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
 	client->rsize = rsize;
 	client->wsize = wsize;
 	client->timeoutms = timeoutms;
-	client->seek = seek;
+	client->seek = seek < 0 ? 0 : seek;
 	client->rw_buf_size = blksize * wsize;
 	client->blk_expected = 1;
 
@@ -754,11 +758,11 @@ static void handle_wrq(const char *buf, size_t len, struct sockaddr_qrtr *sq)
 
 	if (do_oack) {
 		tftp_send_oack(client->sock, &blksize,
-			       tsize ? (size_t*)&tsize : NULL,
+			       (size_t *)&tsize,
 			       wsize ? &wsize : NULL,
 			       &client->timeoutms,
 			       rsize ? &rsize : NULL,
-			       seek ? &seek : NULL);
+			       seek >= 0 ? &seek : NULL);
 	} else {
 		tftp_send_data(client, 1, 0, 0);
 	}
@@ -788,7 +792,8 @@ static int handle_reader(struct tftp_client *client)
 	int ret;
 
 	sl = sizeof(sq);
-	len = recvfrom(client->sock, buf, sizeof(buf), 0, (void *)&sq, &sl);
+	/* Reserve one byte so the ERROR message can be NUL-terminated below */
+	len = recvfrom(client->sock, buf, sizeof(buf) - 1, 0, (void *)&sq, &sl);
 	if (len < 0) {
 		ret = -errno;
 		if (ret != -ENETRESET)
@@ -800,6 +805,13 @@ static int handle_reader(struct tftp_client *client)
 	if (sq.sq_node != client->sq.sq_node ||
 	    sq.sq_port != client->sq.sq_port) {
 		log_debug("Discarding spoofed message\n");
+		return -1;
+	}
+
+	/* Need at least opcode and block/error fields */
+	if (len < 4) {
+		log_err("Received short packet (%zd bytes) from %d:%d\n",
+			len, sq.sq_node, sq.sq_port);
 		return -1;
 	}
 
@@ -875,6 +887,17 @@ static int handle_writer(struct tftp_client *client)
 	    sq.sq_port != client->sq.sq_port)
 		return -1;
 
+	/*
+	 * Need at least opcode and block fields; without this a short packet
+	 * makes payload (len - 4) underflow and the memcpy below runs wild.
+	 */
+	if (len < 4) {
+		log_err("Received short packet (%zd bytes) from %d:%d\n",
+			len, sq.sq_node, sq.sq_port);
+		tftp_send_error(client->sock, TFTP_ERROR_EBADOP, "Malformed packet");
+		return -1;
+	}
+
 	opcode = buf[0] << 8 | buf[1];
 	block = buf[2] << 8 | buf[3];
 	if (opcode != OP_DATA) {
@@ -911,8 +934,9 @@ static int handle_writer(struct tftp_client *client)
 	memcpy(client->rw_buf + client->blk_offset, buf, payload);
 	client->blk_offset += payload;
 
-	/* Write to file if all the wsize blocks are recieved */
-	if (block % client->wsize == 0) {
+	/* Write to file if all the wsize blocks are recieved
+	 * or received buffer that is less than blksize */
+	if ((block % client->wsize == 0) || (payload < client->blksize)) {
 		ret = write(client->fd, client->rw_buf, client->blk_offset);
 		if (ret < 0) {
 			log_err("failed to write data: %s\n", strerror(errno));
@@ -1067,6 +1091,7 @@ int main(int argc, char **argv)
 
 		if (rx_fd >= 0) {
 			sl = sizeof(sq);
+			/* Reserve one byte so an ERROR message can be NUL-terminated */
 			len = recvfrom(rx_fd, buf, sizeof(buf) - 1, 0, (void *)&sq, &sl);
 			if (len < 0) {
 				ret = -errno;
